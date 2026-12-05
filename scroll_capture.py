@@ -224,9 +224,10 @@ SETTLE_MAX = 3.0        # longest we'll wait for a page to stop moving
 BOTTOM_RETRIES = 2      # extra tries at the bottom, in case an endless feed is loading more
 
 # Window mode (B) can't read the page, so it compares screenshots to see how far the
-# content really moved, and adjusts. It aims to move 75% of the scrolling area each
-# time, so every screenshot repeats a quarter of the last one and nothing is skipped.
-WINDOW_TARGET = 0.75
+# content really moved, and adjusts. It aims to move 85% of the scrolling area each
+# time, so every screenshot repeats a little of the last one and nothing is skipped.
+# (Don't go above 0.85: past 90% the screenshots overlap too little to line them up.)
+WINDOW_TARGET = 0.85
 WINDOW_FIRST_TRY = 0.25 # the first scroll is small, until we've measured how this app scrolls
 WINDOW_SETTLE = 0.3     # first pause after scrolling, before checking whether the window is still
 # Different apps listen to different kinds of scrolling, so we try these in order
