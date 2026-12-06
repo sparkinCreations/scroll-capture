@@ -599,11 +599,14 @@ class WindowJob(Job):
                            "page_down": 1}
             self.gaps = []                    # places where the page jumped too far to line up
             self.way = None                   # the way of scrolling that works in this app
-            self.rate = dict.fromkeys(self.amount, 0.0)   # screenshot pixels moved per unit sent
+            # Screenshot pixels moved per unit sent, for the last few scrolls of each way.
+            self.rates = {way: [] for way in self.amount}
             # Mouse-wheel scrolling can run backwards ("natural scrolling" on Macs), so we check
             # which way the page really moved and flip the direction if needed (once per way).
             self.flip = {"pixels": 1, "lines": 1}
             self.flipped = set()
+            # (top, bottom) of the part of the window that scrolls, learned as we go.
+            self.frame = None
 
             folder = new_folder(window["app"])
             self.say("status", t("going_to_top"))
@@ -673,18 +676,20 @@ class WindowJob(Job):
             if not self.grab_when_still(window_id, path):
                 return False
 
-            moved, area = content_shift(last, path)
-            if moved in (0, None) and way in self.flip and way not in self.flipped \
-                    and content_shift(path, last)[0] not in (0, None):
+            moved, area = self.measure(last, path)
+            if moved in (0, None) and self.way is None and way in self.flip \
+                    and way not in self.flipped and content_shift(path, last)[0] not in (0, None):
                 # It scrolled UP instead of down: this wheel runs backwards. Flip it, and
                 # send twice as much the other way (undo that, then go down).
                 # (Scrolling up can look like "didn't move" or like a jump, so check both.)
+                # Only on the first scroll: once a way has scrolled down, it doesn't
+                # turn around, and a blank stretch can look like it went up when it didn't.
                 self.flip[way] *= -1
                 self.flipped.add(way)
                 self.send(way, sent * 2)
                 if not self.grab_when_still(window_id, path):
                     return False
-                moved, area = content_shift(last, path)
+                moved, area = self.measure(last, path)
             if moved == 0:
                 continue                      # didn't move: try again or try the next way
             self.way = way
@@ -705,13 +710,30 @@ class WindowJob(Job):
                 return True
             elif way != "page_down":
                 # Learn how far this app scrolls per unit we send, then size the next scroll
-                # to move about WINDOW_TARGET of the scrolling area. We keep the FASTEST rate
-                # seen: a scroll that hits the bottom moves less than asked, and believing
-                # that would make the next scroll overshoot and skip content.
-                self.rate[way] = max(self.rate[way], moved / sent)
-                self.amount[way] = max(1, WINDOW_TARGET * area / self.rate[way])
+                # to move about WINDOW_TARGET of the scrolling area. We go by the FASTEST of
+                # the last few scrolls: a scroll that hits the bottom moves less than asked,
+                # and believing that would make the next scroll overshoot and skip content.
+                # Only the last few, because a blank stretch can now and then make a scroll
+                # look much bigger than it was, and remembering that forever would keep
+                # every scroll after it tiny.
+                recent = self.rates[way]
+                recent.append(moved / sent)
+                del recent[:-3]
+                # Grow at most to double the last scroll: some apps scroll further per unit
+                # on bigger scrolls, so a jump straight from a small first scroll to a full
+                # one can go past a whole screen.
+                self.amount[way] = max(1, min(WINDOW_TARGET * area / max(recent), sent * 2))
             return True
         return False
+
+    def measure(self, last, path):
+        """content_shift, remembering how tall the scrolling part is from earlier shots.
+        Returns (moved, area)."""
+        moved, area, region = content_shift(last, path, self.frame)
+        if region:
+            self.frame = region if self.frame is None else \
+                (min(self.frame[0], region[0]), max(self.frame[1], region[1]))
+        return moved, area
 
     def send(self, way, amount):
         """send_scroll, with the direction flipped for wheels that run backwards."""
@@ -783,7 +805,7 @@ class WindowJob(Job):
             self.send("arrows_up", 3)
             if not self.grab_when_still(window_id, path):
                 break
-            moved, area = content_shift(last, path)
+            moved, area = self.measure(last, path)
             if moved is not None:
                 break
         return moved, area
@@ -962,21 +984,28 @@ def grab_window(window_id, path):
     return path.exists() and path.stat().st_size > 0
 
 
-def content_shift(first, second):
+def content_shift(first, second, frame=None):
     """How far the content moved up between two screenshots of the same window.
 
-    Returns (moved, area), both in screenshot pixels:
+    Returns (moved, area, region), in screenshot pixels:
       moved = 0     nothing scrolled
       moved = N     the content moved up N pixels
       moved = None  the content changed, but it didn't line up with the last shot
       area          the height of the part that scrolls (without toolbars and
                     sticky headers, which stay put)
+      region        (top, bottom) of that part, when the content lined up; else None
 
     How: rows that are identical in both shots at the top and bottom are the parts that
     don't scroll. In the part between them, we slide the new shot against the old one
     and find where they match. First roughly, on small copies (fast), then exactly, at
     full size, for the best few guesses. The exact check matters: lines of text look
-    alike, and on small copies a wrong position can look like a match."""
+    alike, and on small copies a wrong position can look like a match.
+
+    Blank stretches fool the first step: if both shots happen to be blank at the bottom,
+    those rows look like they don't scroll, the part that scrolls looks smaller than it
+    is, and a normal scroll looks too big to line up. So when it doesn't line up, and
+    frame (the (top, bottom) of the scrolling part, from earlier shots) is bigger, we
+    try again with that."""
     scale = 4
     with Image.open(first) as a, Image.open(second) as b:
         # Shots of the same window can differ by a pixel or two in size; compare the shared part.
@@ -985,7 +1014,6 @@ def content_shift(first, second):
         new_full = b.convert("L").crop((0, 0, width, height))
     size = (max(1, width // scale), max(1, height // scale))
     old, new = old_full.resize(size), new_full.resize(size)
-    w, h = size
 
     # Find the part that scrolls: skip rows that are the same in both shots,
     # from the top (toolbars, sticky headers) and from the bottom.
@@ -996,41 +1024,55 @@ def content_shift(first, second):
     bottom = height
     while bottom > top and rows[bottom - 1] < 1.0:
         bottom -= 1
-    area = bottom - top
-    if area < height * 0.05:
-        return 0, height                     # (almost) nothing changed: it didn't scroll
+    if bottom - top < height * 0.05:
+        return 0, height, None               # (almost) nothing changed: it didn't scroll
 
     def mismatch(old_img, new_img, t, btm, shift):
         part_old = old_img.crop((0, t + shift, old_img.width, btm))
         part_new = new_img.crop((0, t, new_img.width, btm - shift))
         return ImageStat.Stat(ImageChops.difference(part_old, part_new)).mean[0]
 
-    # 1) Rough search on the small copies.
-    t, btm = top // scale, -(-bottom // scale)
-    rough = []
-    for shift in range(1, int((btm - t) * 0.9)):     # keep at least 10% overlapping
-        rough.append((mismatch(old, new, t, btm, shift), shift))
-    rough.sort()
+    def line_up(top, bottom):
+        area = bottom - top
+        # 1) Rough search on the small copies.
+        t, btm = top // scale, -(-bottom // scale)
+        rough = []
+        for shift in range(1, int((btm - t) * 0.9)):     # keep at least 10% overlapping
+            rough.append((mismatch(old, new, t, btm, shift), shift))
+        rough.sort()
 
-    # 2) Exact check at full size around the best few rough guesses.
-    unmoved = mismatch(old_full, new_full, top, bottom, 0)
-    best_shift, best = 0, unmoved
-    checked = set()
-    for _, guess in rough[:6]:
-        for shift in range(guess * scale - scale, guess * scale + scale + 1):
-            if shift < 1 or shift >= area * 0.95 or shift in checked:
-                continue
-            checked.add(shift)
-            score = mismatch(old_full, new_full, top, bottom, shift)
-            if score < best:
-                best_shift, best = shift, score
-    if best_shift == 0:
-        return 0, area                       # changed in place (a video, an ad), but didn't scroll
-    # A true match is nearly perfect, because scrolled content is drawn the same way
-    # again. A best guess that is merely "close" means there was no real overlap.
-    if best > min(2.5, max(0.8, unmoved * 0.25)):
-        return None, area                    # changed, but nothing lines up: it jumped too far
-    return best_shift, area
+        # 2) Exact check at full size around the best few rough guesses.
+        unmoved = mismatch(old_full, new_full, top, bottom, 0)
+        best_shift, best = 0, unmoved
+        checked = set()
+        for _, guess in rough[:6]:
+            for shift in range(guess * scale - scale, guess * scale + scale + 1):
+                if shift < 1 or shift >= area * 0.95 or shift in checked:
+                    continue
+                checked.add(shift)
+                score = mismatch(old_full, new_full, top, bottom, shift)
+                if score < best:
+                    best_shift, best = shift, score
+        if best_shift == 0:
+            return 0, area, None             # changed in place (a video, an ad), but didn't scroll
+        # A true match is nearly perfect, because scrolled content is drawn the same way
+        # again. A best guess that is merely "close" means there was no real overlap.
+        if best > min(2.5, max(0.8, unmoved * 0.25)):
+            return None, area, None          # changed, but nothing lines up: it jumped too far
+        return best_shift, area, (top, bottom)
+
+    result = line_up(top, bottom)
+    if result[0] in (0, None) and frame:
+        wider = (min(top, frame[0]), max(bottom, min(height, frame[1])))
+        if wider != (top, bottom):
+            retry = line_up(*wider)
+            if retry[0]:
+                return retry
+        # Nearly the whole scrolling part changed and nothing lines up: that's a scroll
+        # that went too far, not a video or an ad changing in place.
+        if result[0] == 0 and bottom - top >= 0.9 * (frame[1] - frame[0]):
+            return None, result[1], None
+    return result
 
 
 # ---------- other helpers ----------
