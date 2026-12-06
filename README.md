@@ -32,16 +32,10 @@ Turn the environment on. Your Terminal line then starts with `(scroll-capture-en
 source scroll-capture-env/bin/activate
 ```
 
-With the environment on, install the pieces:
+With the environment on, install the pieces. On a Mac this also installs the tools for capturing a window on your screen:
 
 ```bash
-pip install playwright pillow
-```
-
-On a Mac, also install the tools for capturing a window on your screen:
-
-```bash
-pip install pyobjc-framework-Quartz pyobjc-framework-ApplicationServices
+pip install -r requirements.txt
 ```
 
 The first time you open a link, the app downloads its browser. That happens once and takes about a minute.
@@ -100,8 +94,8 @@ Logins from the app's own browser are remembered between runs in `~/.scroll_capt
 
 ## If something goes wrong
 
-- **`zsh: command not found: pip`**: the environment isn't on. Run `source scroll-capture-env/bin/activate` from the app's folder, then the `pip install` lines again.
-- **`Missing pieces. Run: pip install playwright pillow`**: the environment isn't on, or the install step was skipped. Turn the environment on and try again. If it still says this, run the `pip install` lines.
+- **`zsh: command not found: pip`**: the environment isn't on. Run `source scroll-capture-env/bin/activate` from the app's folder, then `pip install -r requirements.txt` again.
+- **`Missing pieces. Run: pip install playwright pillow`**: the environment isn't on, or the install step was skipped. Turn the environment on and try again. If it still says this, run `pip install -r requirements.txt`.
 - **`No such file or directory`** when turning the environment on or starting the app: you're not in the app's folder. Run the `cd` line first.
 
 ## Known limits
@@ -115,3 +109,7 @@ Logins from the app's own browser are remembered between runs in `~/.scroll_capt
 Every piece of text the person sees is in `LABELS` at the top of `scroll_capture.py`. To add a language, copy the `"en"` block, change the key to the language code (like `"es"` or `"fr"`), and translate the text on the right. Keep the words in `{curly braces}` exactly as they are.
 
 The app uses the computer's language when it has labels for it. To choose one yourself, set `SCROLL_CAPTURE_LANG`, for example `SCROLL_CAPTURE_LANG=es python scroll_capture.py`.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

@@ -1,0 +1,8 @@
+# Install with:  pip install -r requirements.txt
+playwright>=1.40
+pillow>=10.0
+
+# Mac only: for capturing a window on your screen. Skipped on other systems.
+pyobjc-framework-Quartz>=10.0; sys_platform == "darwin"
+pyobjc-framework-Cocoa>=10.0; sys_platform == "darwin"
+pyobjc-framework-ApplicationServices>=10.0; sys_platform == "darwin"
