@@ -12,13 +12,29 @@ Scroll Capture is a small desktop app, written in Python, that scrolls a page fo
 
 ## Setup
 
-You need Python 3.9 or newer.
+You need Python 3.9 or newer. Do these steps once, in Terminal, in this order.
 
-Create an environment and install the pieces (one time):
+Go to the folder that has `scroll_capture.py` in it (change the path if yours is somewhere else):
+
+```bash
+cd "/path/to/Scroll Capture"
+```
+
+Create an environment, a private place for the pieces this app needs:
 
 ```bash
 python3 -m venv scroll-capture-env
+```
+
+Turn the environment on. Your Terminal line then starts with `(scroll-capture-env)`:
+
+```bash
 source scroll-capture-env/bin/activate
+```
+
+With the environment on, install the pieces:
+
+```bash
 pip install playwright pillow
 ```
 
@@ -31,6 +47,16 @@ pip install pyobjc-framework-Quartz pyobjc-framework-ApplicationServices
 The first time you open a link, the app downloads its browser. That happens once and takes about a minute.
 
 ## Run it
+
+Every time you open a new Terminal window, go to the folder and turn the environment on again before starting the app.
+
+```bash
+cd "/path/to/Scroll Capture"
+```
+
+```bash
+source scroll-capture-env/bin/activate
+```
 
 ```bash
 python scroll_capture.py
@@ -71,6 +97,12 @@ Turn them on in System Settings > Privacy & Security, then quit and reopen Termi
 Each capture gets its own folder inside `Pictures/Scroll Captures`, named after the site or app plus the date and time. The screenshots are numbered `001.png`, `002.png` and so on. The folder opens when the capture finishes.
 
 Logins from the app's own browser are remembered between runs in `~/.scroll_capture_profile`.
+
+## If something goes wrong
+
+- **`zsh: command not found: pip`**: the environment isn't on. Run `source scroll-capture-env/bin/activate` from the app's folder, then the `pip install` lines again.
+- **`Missing pieces. Run: pip install playwright pillow`**: the environment isn't on, or the install step was skipped. Turn the environment on and try again. If it still says this, run the `pip install` lines.
+- **`No such file or directory`** when turning the environment on or starting the app: you're not in the app's folder. Run the `cd` line first.
 
 ## Known limits
 
