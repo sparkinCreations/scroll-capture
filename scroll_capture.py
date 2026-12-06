@@ -1043,23 +1043,48 @@ def content_shift(first, second, frame=None):
 
         # 2) Exact check at full size around the best few rough guesses.
         unmoved = mismatch(old_full, new_full, top, bottom, 0)
+        good_enough = min(2.5, max(0.8, unmoved * 0.25))
         best_shift, best = 0, unmoved
-        checked = set()
+        checked = {}
         for _, guess in rough[:6]:
             for shift in range(guess * scale - scale, guess * scale + scale + 1):
                 if shift < 1 or shift >= area * 0.95 or shift in checked:
                     continue
-                checked.add(shift)
-                score = mismatch(old_full, new_full, top, bottom, shift)
+                score = checked[shift] = mismatch(old_full, new_full, top, bottom, shift)
                 if score < best:
                     best_shift, best = shift, score
         if best_shift == 0:
             return 0, area, None             # changed in place (a video, an ad), but didn't scroll
         # A true match is nearly perfect, because scrolled content is drawn the same way
         # again. A best guess that is merely "close" means there was no real overlap.
-        if best > min(2.5, max(0.8, unmoved * 0.25)):
-            return None, area, None          # changed, but nothing lines up: it jumped too far
-        return best_shift, area, (top, bottom)
+        if best <= good_enough:
+            return best_shift, area, (top, bottom)
+        # Maybe it's close only because of a see-through bar at the top or bottom (a
+        # blurred menu bar): it stays put but shows whatever scrolls behind it, so it
+        # changes in every shot and never lines up. Try again without such a band.
+        for shift in sorted(checked, key=checked.get)[:5]:
+            score, cut_top, cut_bottom = edges_left_out(top, bottom, shift)
+            if score <= good_enough:
+                return shift, area - cut_top - cut_bottom, (top + cut_top, bottom - cut_bottom)
+        return None, area, None              # changed, but nothing lines up: it jumped too far
+
+    def edges_left_out(top, bottom, shift):
+        """How well the shots match at this shift, leaving out a band of rows at the top
+        and bottom (up to 15% of the window each) that doesn't match. Returns the score
+        and how many rows were left out at the top and at the bottom."""
+        diff = ImageChops.difference(old_full.crop((0, top + shift, width, bottom)),
+                                     new_full.crop((0, top, width, bottom - shift)))
+        n = diff.height
+        per_row = list(diff.convert("F").resize((1, n), Image.BOX).getdata())
+        limit = min(int(height * 0.15), n)
+        bad = [i for i in range(limit) if per_row[i] > 2.5]
+        cut_top = bad[-1] + 1 if bad else 0
+        bad = [i for i in range(limit) if per_row[n - 1 - i] > 2.5]
+        cut_bottom = bad[-1] + 1 if bad else 0
+        rest = per_row[cut_top:n - cut_bottom]
+        if len(rest) < max(20, n * 0.5):
+            return float("inf"), 0, 0        # too little left to tell
+        return sum(rest) / len(rest), cut_top, cut_bottom
 
     result = line_up(top, bottom)
     if result[0] in (0, None) and frame:
