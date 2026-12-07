@@ -33,6 +33,7 @@ How the code is organized:
     the step guide and the buttons.
 """
 
+import json
 import locale
 import os
 import queue
@@ -48,7 +49,10 @@ from tkinter import ttk
 from urllib.parse import urlparse
 
 
-# ---------- text the person sees (one block per language) ----------
+# ---------- text the person sees ----------
+#
+# English is here; every other language is a file in the languages folder, named
+# after its language code (es.json for Spanish). See "Adding a language" in the README.
 #
 # Rules for translators:
 #   - Keep the words in {curly braces} exactly as they are; the app fills them in.
@@ -57,8 +61,11 @@ from urllib.parse import urlparse
 
 LABELS = {
     "en": {
+        "language_name": "English",          # the language's name, in that language
+
         # window
         "app_title": "Scroll Capture",
+        "language_label": "Language:",
         "mode_question": "What do you want to capture?",
         "mode_link": "A web page from a link (opens in its own browser)",
         "mode_window": "A window on my screen (your own browser, or any app)",
@@ -144,7 +151,7 @@ LABELS = {
         "err_already_open": "Scroll Capture is already open in another window. Close it and try again.",
         "err_closed": "The browser window was closed.",
         "err_other": "Something went wrong: {detail}",
-        "err_missing": "Missing pieces. Run:  pip install playwright pillow",
+        "err_missing": "Missing pieces. Run:  pip install -r requirements.txt",
         "err_screen_permission": ("Scroll Capture needs Screen Recording permission to take the "
                                   "screenshots. Open System Settings > Privacy & Security > Screen "
                                   "Recording, turn on Terminal (or the app you start Scroll Capture "
@@ -157,19 +164,66 @@ LABELS = {
                             "Click Refresh and choose it again."),
         "err_capture_failed": ("Couldn't take a screenshot of that window. Check that Terminal has "
                                "Screen Recording permission."),
-
-        # names used on disk
-        "save_folder": "Scroll Captures",
-        "pdf_name": "capture.pdf",
     },
 }
 
+LANGUAGES_DIR = Path(__file__).resolve().parent / "languages"
+SETTINGS_FILE = Path.home() / ".scroll_capture_settings.json"   # remembers the chosen language
+
+
+def load_languages():
+    """Add every languages/xx.json to LABELS. A file that can't be read is skipped,
+    so a typo in one translation can't stop the app from starting."""
+    for path in sorted(LANGUAGES_DIR.glob("*.json")):
+        try:
+            labels = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(labels, dict) and labels.get("language_name"):
+            LABELS[path.stem] = labels
+
+
+def read_settings():
+    try:
+        settings = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+        return settings if isinstance(settings, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings(**changes):
+    settings = read_settings()
+    settings.update(changes)
+    try:
+        SETTINGS_FILE.write_text(json.dumps(settings, indent=2), encoding="utf-8")
+    except OSError:
+        pass                                  # not worth failing over: it just won't be remembered
+
+
+def mac_languages():
+    """The languages chosen in the Mac's System Settings, most preferred first
+    (like "es-419" or "zh-Hans-US"). Terminal's own language setting (LANG) is often
+    English even when the Mac isn't, so this is the better guide."""
+    if sys.platform != "darwin":
+        return []
+    try:
+        out = subprocess.run(["defaults", "read", "-g", "AppleLanguages"],
+                             capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [part.strip().strip('",') for part in out.splitlines()
+            if part.strip().strip('",') not in ("(", ")", "")]
+
 
 def detect_language():
-    """Use the computer's language if we have labels for it, otherwise English."""
-    for value in (os.environ.get("SCROLL_CAPTURE_LANG"),   # manual override
+    """Which language to show: the one chosen in the app (remembered from last time),
+    else the computer's language if we have it, else English."""
+    candidates = [os.environ.get("SCROLL_CAPTURE_LANG"),      # manual override for one run
+                  read_settings().get("language"),
+                  *mac_languages(),
                   os.environ.get("LANG"),
-                  locale.getlocale()[0]):
+                  locale.getlocale()[0]]
+    for value in candidates:
         if value:
             code = value.split("_")[0].split("-")[0].split(".")[0].lower()
             if code in LABELS:
@@ -177,6 +231,7 @@ def detect_language():
     return "en"
 
 
+load_languages()
 LANGUAGE = detect_language()
 
 
@@ -214,7 +269,8 @@ if sys.platform == "darwin":
 
 PROFILE_DIR = Path.home() / ".scroll_capture_profile"  # remembers logins between runs
 PICTURES = Path.home() / "Pictures"
-SAVE_ROOT = (PICTURES if PICTURES.is_dir() else Path.home()) / t("save_folder")
+SAVE_ROOT = (PICTURES if PICTURES.is_dir() else Path.home()) / "Scroll Captures"   # same in every language
+PDF_NAME = "capture.pdf"
 
 DEFAULT_LIMIT = 100     # screenshot limit, so endless feeds can't run forever
 LIMIT_RANGE = (1, 500)  # what the person can set the limit to
@@ -365,7 +421,7 @@ class Job(threading.Thread):
         if self.make_pdf and shots:
             self.say("status", t("making_pdf"))
             try:
-                save_pdf(shots, folder / t("pdf_name"))
+                save_pdf(shots, folder / PDF_NAME)
                 note += t("pdf_saved")
             except Exception as e:
                 note += t("pdf_failed", error=e)
@@ -607,6 +663,10 @@ class WindowJob(Job):
             self.flipped = set()
             # (top, bottom) of the part of the window that scrolls, learned as we go.
             self.frame = None
+            # Once the scroll wheel works in this app, we stop using the arrow keys. In many
+            # apps they don't scroll: in Finder they change which file is selected, and in
+            # apps like Keynote they move whatever is selected, which changes the document.
+            self.wheel_works = False
 
             folder = new_folder(window["app"])
             self.say("status", t("going_to_top"))
@@ -654,18 +714,20 @@ class WindowJob(Job):
                 break
             note = ""
             if self.gaps:
-                note = t("gaps_note", pairs=", ".join(f"{n} and {n + 1}" for n in self.gaps))
+                note = t("gaps_note", pairs=", ".join(f"{n}–{n + 1}" for n in self.gaps))
             self.finish(shots, folder, reason, note)
         except Exception as e:
             self.say("error", friendly_error(e))
 
-    def scroll_and_grab(self, window_id, last, path):
+    def scroll_and_grab(self, window_id, last, path, depth=0):
         """Scroll once and screenshot. True if the content moved.
 
         Until we know how this app scrolls, try each way once. Once one has worked,
         a failure probably means the bottom, so try that way again with a longer
         wait (an endless feed may still be loading more), then give up."""
         tries = [self.way, self.way] if self.way else list(SCROLL_WAYS)
+        if self.wheel_works:
+            tries = [way for way in tries if way != "arrows"]
         for attempt, way in enumerate(tries):
             if self.stop_clicked.is_set() or self.mouse_moved():
                 return False
@@ -693,6 +755,8 @@ class WindowJob(Job):
             if moved == 0:
                 continue                      # didn't move: try again or try the next way
             self.way = way
+            if way in ("pixels", "lines"):
+                self.wheel_works = True
             if moved is None:
                 # The content changed but doesn't line up with the last shot: it jumped
                 # more than a screen, so something was skipped. Back up a little at a time
@@ -704,7 +768,12 @@ class WindowJob(Job):
                     self.gaps.append(int(last.stem))   # couldn't recover: tell the person
                     return True
                 if moved == 0:
-                    return False                       # backed up to where we started
+                    # Backed up to about where we started (or can't tell, on a blank
+                    # stretch). That's not the bottom: it just went further. Try again,
+                    # with the smaller scroll.
+                    if depth < 3:
+                        return self.scroll_and_grab(window_id, last, path, depth + 1)
+                    return False
                 if way == "page_down":
                     self.way = "arrows"                # the arrow keys work here, and they take smaller steps
                 return True
@@ -759,6 +828,7 @@ class WindowJob(Job):
         before, after = folder / "top-check-1.png", folder / "top-check-2.png"
         ways_up = [("home", 1), ("pixels", -400), ("lines", -8), ("arrows_up", 10)]
         useless = set()                               # ways that don't take us up in this app
+        moved_up = False                              # has anything taken us up yet?
         deadline = time.monotonic() + 60              # never spend more than a minute on this
         try:
             if not grab_window(window_id, before):
@@ -768,23 +838,31 @@ class WindowJob(Job):
                 for way, amount in list(ways_up):
                     if way in useless:
                         continue
+                    if way == "arrows_up" and (self.wheel_works or moved_up):
+                        continue                      # only if nothing else works (see wheel_works in run())
                     if self.stop_clicked.is_set() or self.mouse_moved():
                         return False
                     self.send(way, amount)
                     if not self.grab_when_still(window_id, after):
                         return False
                     result = self.which_way(before, after)
+                    if way == "home" and result == "none" and mostly_changed(before, after):
+                        result = "jumped"             # moved too far to line up (Home only goes up)
                     if result == "scrolled_up" or (result == "jumped" and way == "home"):
                         went_up = True                # (Home only ever goes up)
+                        if way in ("pixels", "lines"):
+                            self.wheel_works = True
                     elif result == "scrolled_down" and way in self.flip and way not in self.flipped:
                         self.flip[way] *= -1          # this wheel runs backwards: flip it, use it again
                         self.flipped.add(way)
                         went_up = True                # we moved, so keep going
+                        self.wheel_works = True
                     elif result != "none":
                         useless.add(way)              # moved the wrong way, or too far to tell: stop using it
                     if result != "none":
                         after.replace(before)
                     if went_up:
+                        moved_up = True
                         ways_up.remove((way, amount))  # try the way that worked first next time
                         ways_up.insert(0, (way, amount))
                         break
@@ -796,13 +874,17 @@ class WindowJob(Job):
             after.unlink(missing_ok=True)
 
     def back_up_until_it_lines_up(self, window_id, last, path):
-        """After a jump that went too far, press the Up arrow a few times at a time
-        until the new screenshot overlaps the last one again."""
+        """After a jump that went too far, go back up a little at a time until the new
+        screenshot overlaps the last one again: with the scroll wheel if that's what
+        scrolls this app, else with the Up arrow."""
         moved, area = None, 0
         for _ in range(8):
             if self.stop_clicked.is_set() or self.mouse_moved():
                 break
-            self.send("arrows_up", 3)
+            if self.way in ("pixels", "lines"):
+                self.send(self.way, -max(1, self.amount[self.way] / 6))   # about 1/7 of a screen
+            else:
+                self.send("arrows_up", 3)
             if not self.grab_when_still(window_id, path):
                 break
             moved, area = self.measure(last, path)
@@ -1001,6 +1083,9 @@ def content_shift(first, second, frame=None):
     full size, for the best few guesses. The exact check matters: lines of text look
     alike, and on small copies a wrong position can look like a match.
 
+    Things that stay put on top of the scrolling part (a see-through menu bar, a floating
+    banner) never line up; for those we count the lines of content that do.
+
     Blank stretches fool the first step: if both shots happen to be blank at the bottom,
     those rows look like they don't scroll, the part that scrolls looks smaller than it
     is, and a normal scroll looks too big to line up. So when it doesn't line up, and
@@ -1012,6 +1097,13 @@ def content_shift(first, second, frame=None):
         width, height = min(a.width, b.width), min(a.height, b.height)
         old_full = a.convert("L").crop((0, 0, width, height))
         new_full = b.convert("L").crop((0, 0, width, height))
+    # Many apps scroll only one pane (Notes, Mail, a chat), while side panels stay put.
+    # Compare only the columns that changed, or still panels would spoil every match.
+    left, right = changed_columns(old_full, new_full)
+    if right > left:
+        old_full = old_full.crop((left, 0, right, height))
+        new_full = new_full.crop((left, 0, right, height))
+        width = right - left
     size = (max(1, width // scale), max(1, height // scale))
     old, new = old_full.resize(size), new_full.resize(size)
 
@@ -1027,6 +1119,15 @@ def content_shift(first, second, frame=None):
     if bottom - top < height * 0.05:
         return 0, height, None               # (almost) nothing changed: it didn't scroll
 
+    # How much each row of the new shot has in it: 0 for a blank row, more for text.
+    nudged = new_full.crop((1, 0, width, height))
+    detail = list(ImageChops.difference(new_full.crop((0, 0, width - 1, height)), nudged)
+                  .convert("F").resize((1, height), Image.BOX).getdata())
+    small_w = new.width
+    detail_small = list(ImageChops.difference(new.crop((0, 0, small_w - 1, new.height)),
+                                              new.crop((1, 0, small_w, new.height)))
+                        .convert("F").resize((1, new.height), Image.BOX).getdata())
+
     def mismatch(old_img, new_img, t, btm, shift):
         part_old = old_img.crop((0, t + shift, old_img.width, btm))
         part_new = new_img.crop((0, t, new_img.width, btm - shift))
@@ -1036,10 +1137,12 @@ def content_shift(first, second, frame=None):
         area = bottom - top
         # 1) Rough search on the small copies.
         t, btm = top // scale, -(-bottom // scale)
-        rough = []
+        rough, by_lines = [], []
         for shift in range(1, int((btm - t) * 0.9)):     # keep at least 10% overlapping
             rough.append((mismatch(old, new, t, btm, shift), shift))
+            by_lines.append((-rough_lines(t, btm, shift), shift))
         rough.sort()
+        by_lines.sort()
 
         # 2) Exact check at full size around the best few rough guesses.
         unmoved = mismatch(old_full, new_full, top, bottom, 0)
@@ -1053,38 +1156,61 @@ def content_shift(first, second, frame=None):
                 score = checked[shift] = mismatch(old_full, new_full, top, bottom, shift)
                 if score < best:
                     best_shift, best = shift, score
-        if best_shift == 0:
-            return 0, area, None             # changed in place (a video, an ad), but didn't scroll
         # A true match is nearly perfect, because scrolled content is drawn the same way
         # again. A best guess that is merely "close" means there was no real overlap.
-        if best <= good_enough:
+        if best_shift and best <= good_enough:
             return best_shift, area, (top, bottom)
-        # Maybe it's close only because of a see-through bar at the top or bottom (a
-        # blurred menu bar): it stays put but shows whatever scrolls behind it, so it
-        # changes in every shot and never lines up. Try again without such a band.
-        for shift in sorted(checked, key=checked.get)[:5]:
-            score, cut_top, cut_bottom = edges_left_out(top, bottom, shift)
-            if score <= good_enough:
-                return shift, area - cut_top - cut_bottom, (top + cut_top, bottom - cut_bottom)
+        # Maybe it's close only because something stays put on top of the scrolling part:
+        # a see-through menu bar, a floating banner or button, a chat's message box. Those
+        # never line up. So count the lines of real content (rows that aren't blank) that
+        # match exactly: at the right shift most of them do, at a wrong one almost none.
+        found = None                         # (lines matched, shift, uncovered part)
+        guesses = [g for _, g in rough[:12]] + [g for _, g in by_lines[:12]]
+        for shift in full_size_shifts(guesses):
+            if shift < area * 0.95:
+                matched, clean = matching_rows(top, bottom, shift)
+                if clean and (found is None or matched > found[0]):
+                    found = (matched, shift, clean)
+        if found:
+            _, shift, clean = found
+            return shift, clean[1] - clean[0], clean
+        if best_shift == 0:
+            return 0, area, None             # changed in place (a video, an ad), but didn't scroll
         return None, area, None              # changed, but nothing lines up: it jumped too far
 
-    def edges_left_out(top, bottom, shift):
-        """How well the shots match at this shift, leaving out a band of rows at the top
-        and bottom (up to 15% of the window each) that doesn't match. Returns the score
-        and how many rows were left out at the top and at the bottom."""
+    def rough_lines(t, btm, shift):
+        """On the small copies: how many lines of content match at this shift."""
+        diff = ImageChops.difference(old.crop((0, t + shift, old.width, btm)),
+                                     new.crop((0, t, new.width, btm - shift)))
+        per_row = diff.convert("F").resize((1, diff.height), Image.BOX).getdata()
+        return sum(1 for i, d in enumerate(per_row)
+                   if detail_small[t + i] > 2.0 and d < max(1.5, 0.35 * detail_small[t + i]))
+
+    def full_size_shifts(guesses):
+        """Full-size shifts around these rough guesses."""
+        shifts = []
+        for guess in guesses:
+            shifts += [s for s in range(guess * scale - scale, guess * scale + scale + 1) if s >= 1]
+        return list(dict.fromkeys(shifts))
+
+    def matching_rows(top, bottom, shift):
+        """How many lines of content match exactly at this shift, and, if at least half
+        of them do, the (top, bottom) of the part of the window that nothing covers:
+        without the bands at the top and bottom where content doesn't match. Otherwise
+        (count, None)."""
         diff = ImageChops.difference(old_full.crop((0, top + shift, width, bottom)),
                                      new_full.crop((0, top, width, bottom - shift)))
-        n = diff.height
-        per_row = list(diff.convert("F").resize((1, n), Image.BOX).getdata())
-        limit = min(int(height * 0.15), n)
-        bad = [i for i in range(limit) if per_row[i] > 2.5]
-        cut_top = bad[-1] + 1 if bad else 0
-        bad = [i for i in range(limit) if per_row[n - 1 - i] > 2.5]
-        cut_bottom = bad[-1] + 1 if bad else 0
-        rest = per_row[cut_top:n - cut_bottom]
-        if len(rest) < max(20, n * 0.5):
-            return float("inf"), 0, 0        # too little left to tell
-        return sum(rest) / len(rest), cut_top, cut_bottom
+        per_row = list(diff.convert("F").resize((1, diff.height), Image.BOX).getdata())
+        content = [i for i in range(len(per_row)) if detail[top + i] > 2.0]
+        # (A little leeway: some pages have a faint background shading that stays put.)
+        ok = [per_row[i] < max(1.5, 0.35 * detail[top + i]) for i in content]
+        matched = sum(ok)
+        if matched < max(15, len(content) * 0.5):
+            return matched, None
+        first, last = ok.index(True), len(ok) - 1 - ok[::-1].index(True)
+        clean_top = top + (content[first - 1] + 1 if first > 0 else 0)
+        clean_bottom = top + shift + content[last + 1] if last + 1 < len(ok) else bottom
+        return matched, (clean_top, clean_bottom)
 
     result = line_up(top, bottom)
     if result[0] in (0, None) and frame:
@@ -1093,11 +1219,55 @@ def content_shift(first, second, frame=None):
             retry = line_up(*wider)
             if retry[0]:
                 return retry
+    if result[0] in (0, None) and (top, bottom) != (0, height):
+        # Blank rows at the edges look like they don't scroll, so the part that scrolls can
+        # look much smaller than it is, mostly on the first scroll, before we've learned the
+        # frame. Try the whole window: bars that really stay put just count as lines that
+        # don't match.
+        retry = line_up(0, height)
+        if retry[0]:
+            return retry
+    if result[0] == 0 and frame and bottom - top >= 0.9 * (frame[1] - frame[0]):
         # Nearly the whole scrolling part changed and nothing lines up: that's a scroll
         # that went too far, not a video or an ad changing in place.
-        if result[0] == 0 and bottom - top >= 0.9 * (frame[1] - frame[0]):
-            return None, result[1], None
+        return None, result[1], None
     return result
+
+
+def mostly_changed(first, second):
+    """True if most rows of the window look different in the two screenshots."""
+    with Image.open(first) as a, Image.open(second) as b:
+        width, height = min(a.width, b.width), min(a.height, b.height)
+        diff = ImageChops.difference(a.convert("L").crop((0, 0, width, height)),
+                                     b.convert("L").crop((0, 0, width, height)))
+    rows = diff.convert("F").resize((1, height), Image.BOX).getdata()
+    return sum(1 for r in rows if r >= 1.0) > height * 0.5
+
+
+def changed_columns(old, new):
+    """The (left, right) of the part of the window whose columns changed between two
+    shots. Columns that are the same in both, or nearly, are still panels. If changes are
+    in more than one place (a pane that scrolled, plus a clock in a side panel), it's
+    the widest band of changed columns; small gaps, like a pane's margins, don't split
+    a band. Returns (0, 0) if nothing changed."""
+    width = old.width
+    # For each column, the share of its rows that changed. Scrolling changes most rows;
+    # a highlight under the mouse or a scroll bar in a side panel changes only a few.
+    any_change = ImageChops.difference(old, new).point(lambda v: 255 if v else 0)
+    columns = list(any_change.convert("F").resize((width, 1), Image.BOX).getdata())
+    most = max(columns)
+    if not most:
+        return 0, 0
+    changed = [x for x in range(width) if columns[x] >= most * 0.2]
+    allowed_gap = max(8, int(width * 0.03))
+    bands, start, end = [], changed[0], changed[0]
+    for x in changed[1:]:
+        if x - end > allowed_gap:
+            bands.append((start, end + 1))
+            start = x
+        end = x
+    bands.append((start, end + 1))
+    return max(bands, key=lambda band: band[1] - band[0])
 
 
 # ---------- other helpers ----------
@@ -1167,8 +1337,8 @@ class App:
         self.last_folder = None
         self.windows = []
         self.messages = queue.Queue()
+        self.state = "idle"
 
-        root.title(t("app_title"))
         root.resizable(False, False)
         style = ttk.Style()
         self.bold = tkfont.nametofont("TkDefaultFont").copy()
@@ -1176,8 +1346,33 @@ class App:
         style.configure("Current.TLabel", font=self.bold)     # the step you're on
         style.configure("Muted.TLabel", foreground="gray50")  # steps already done, and notes
 
-        frame = ttk.Frame(root, padding=16)
-        frame.grid()
+        self.page = None
+        self.build()
+        root.protocol("WM_DELETE_WINDOW", self.quit)
+        root.after(100, self.check_messages)
+
+    def build(self):
+        """Make everything in the window, in the current language. Called again, after
+        clearing the window, when the person picks another language."""
+        root = self.root
+        root.title(t("app_title"))
+        self.page = ttk.Frame(root, padding=16)
+        self.page.grid()
+        frame = self.page
+        frame.columnconfigure(0, weight=1)
+
+        # Language menu, top right. Each language is listed by its own name.
+        top = ttk.Frame(frame)
+        top.grid(row=0, column=0, sticky="e", pady=(0, 6))
+        ttk.Label(top, text=t("language_label")).pack(side="left", padx=(0, 6))
+        self.language_codes = sorted(LABELS, key=lambda code: (code != "en", LABELS[code]["language_name"]))
+        self.language_menu = ttk.Combobox(top, state="readonly", width=12,
+                                          values=[LABELS[code]["language_name"] for code in self.language_codes])
+        self.language_menu.current(self.language_codes.index(LANGUAGE))
+        self.language_menu.pack(side="left")
+        self.language_menu.bind("<<ComboboxSelected>>", lambda _: self.change_language())
+        frame = ttk.Frame(frame)
+        frame.grid(row=1, column=0, sticky="we")
         frame.columnconfigure(0, weight=1)
 
         # Which way to capture
@@ -1231,10 +1426,33 @@ class App:
         self.folder_btn = ttk.Button(frame, text=t("open_folder"), command=lambda: open_folder(self.last_folder))
         self.folder_btn.grid(row=10, column=0, sticky="we", pady=(8, 0))
 
-        self.state = "idle"
         self.mode_changed()
-        root.protocol("WM_DELETE_WINDOW", self.quit)
-        root.after(100, self.check_messages)
+
+    def change_language(self):
+        """Switch to the language picked in the menu, remember it, and redraw the window,
+        keeping what the person already filled in."""
+        global LANGUAGE
+        code = self.language_codes[self.language_menu.current()]
+        if code == LANGUAGE or self.state != "idle":
+            return
+        LANGUAGE = code
+        save_settings(language=code)
+        kept = {"mode": self.mode.get(), "link": self.link.get(), "phone": self.phone.get(),
+                "pdf": self.pdf.get(), "limit": self.limit.get()}
+        index = self.window_choice.current()
+        chosen = self.windows[index]["id"] if 0 <= index < len(self.windows) else None
+        self.page.destroy()
+        self.build()
+        self.mode.set(kept["mode"])
+        self.link.insert(0, kept["link"])
+        self.phone.set(kept["phone"])
+        self.pdf.set(kept["pdf"])
+        self.limit.set(kept["limit"])
+        self.mode_changed()
+        ids = [w["id"] for w in self.windows]
+        if chosen in ids:
+            self.window_choice.current(ids.index(chosen))
+            self.refresh_buttons()
 
     # --- building the two panels ---
 
@@ -1322,6 +1540,7 @@ class App:
         self.folder_btn.state(["!disabled"] if self.last_folder else ["disabled"])
         for choice in self.mode_choices:
             choice.state(["disabled"] if busy else ["!disabled"])
+        self.language_menu.state(["disabled"] if busy else ["!disabled"])
 
         # Highlight the current step in bold; steps before it look finished (grey).
         steps = self.link_steps if link_mode else self.window_steps

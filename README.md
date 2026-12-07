@@ -85,6 +85,7 @@ Turn them on in System Settings > Privacy & Security, then quit and reopen Termi
 
 - **Also save a PDF** puts every screenshot into one `capture.pdf`, one screenshot per page.
 - **Screenshot limit** stops endless feeds from running forever. It starts at 100 and can be set from 1 to 500.
+- **Language** at the top right switches the app's language. See [Languages](#languages).
 
 ## Where the screenshots go
 
@@ -95,7 +96,7 @@ Logins from the app's own browser are remembered between runs in `~/.scroll_capt
 ## If something goes wrong
 
 - **`zsh: command not found: pip`**: the environment isn't on. Run `source scroll-capture-env/bin/activate` from the app's folder, then `pip install -r requirements.txt` again.
-- **`Missing pieces. Run: pip install playwright pillow`**: the environment isn't on, or the install step was skipped. Turn the environment on and try again. If it still says this, run `pip install -r requirements.txt`.
+- **`Missing pieces. Run: pip install -r requirements.txt`**: the environment isn't on, or the install step was skipped. Turn the environment on and try again. If it still says this, run `pip install -r requirements.txt`.
 - **`No such file or directory`** when turning the environment on or starting the app: you're not in the app's folder. Run the `cd` line first.
 
 ## Known limits
@@ -104,11 +105,29 @@ Logins from the app's own browser are remembered between runs in `~/.scroll_capt
 - Some sites block the app's own browser. Use the window way for those.
 - In window mode the app can't read the page, so it compares screenshots to see how far the page moved. A page made of identical repeating rows, like an empty table, can fool it.
 
-## Adding a language
+## Languages
 
-Every piece of text the person sees is in `LABELS` at the top of `scroll_capture.py`. To add a language, copy the `"en"` block, change the key to the language code (like `"es"` or `"fr"`), and translate the text on the right. Keep the words in `{curly braces}` exactly as they are.
+Scroll Capture speaks English, Español, Français, Deutsch, Português, Italiano, 简体中文, 日本語 and हिन्दी.
 
-The app uses the computer's language when it has labels for it. To choose one yourself, set `SCROLL_CAPTURE_LANG`, for example `SCROLL_CAPTURE_LANG=es python scroll_capture.py`.
+It starts in your Mac's language (the one set in System Settings > General > Language & Region) if it has it, and in English otherwise. To switch, pick another one from the **Language** menu at the top right of the window. The app remembers your choice for next time. To use a language for one run only, start the app like this:
+
+```bash
+SCROLL_CAPTURE_LANG=fr python scroll_capture.py
+```
+
+Your captures always go in `Pictures/Scroll Captures` and the PDF is always called `capture.pdf`, whatever the language, so they stay together if you switch.
+
+### Adding a language
+
+English is in `LABELS` at the top of `scroll_capture.py`. Every other language is a file in the `languages` folder, named after its language code: `es.json` is Spanish.
+
+To add one, copy an existing file to a new name (like `languages/nl.json` for Dutch), set `language_name` to the language's own name (like `Nederlands`), and translate the text on the right of each line. Keep the words in `{curly braces}` exactly as they are. Then check it:
+
+```bash
+python check_languages.py
+```
+
+It reports any line that's missing, extra, or has a changed `{word}`. A file with a mistake in it is skipped when the app starts, rather than stopping the app.
 
 ## License
 
