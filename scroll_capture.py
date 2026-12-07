@@ -258,6 +258,8 @@ if sys.platform == "darwin":
         from ApplicationServices import (
             AXIsProcessTrustedWithOptions, kAXTrustedCheckOptionPrompt,
             AXUIElementCreateApplication, AXUIElementCopyAttributeValue, AXUIElementPerformAction,
+            AXUIElementCreateSystemWide, AXUIElementCopyElementAtPosition,
+            AXUIElementSetAttributeValue, AXUIElementIsAttributeSettable,
             AXValueGetValue, kAXValueCGPointType, kAXValueCGSizeType,
             kAXWindowsAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXRaiseAction)
         MAC_READY = True
@@ -667,10 +669,27 @@ class WindowJob(Job):
             # apps they don't scroll: in Finder they change which file is selected, and in
             # apps like Keynote they move whatever is selected, which changes the document.
             self.wheel_works = False
+            # If the app tells macOS exactly where it's scrolled to, use that instead of
+            # comparing screenshots: no guessing, no repeats, and a sure bottom.
+            self.exact = ExactScroll.under(*self.point)
+            self.exact_checked = False        # has a screenshot confirmed the exact way works?
+            self.last_move = None             # (moved, area) of the last screenshot comparison
+            self.moves = {}                   # screenshot -> (moved, area) since the one before it
 
             folder = new_folder(window["app"])
             self.say("status", t("going_to_top"))
-            if not self.go_to_top(window["id"], folder):
+            if self.exact:
+                self.exact.go_to(0)
+                if self.stop_clicked.wait(WINDOW_SETTLE):
+                    started = False
+                else:
+                    started = True
+                    if not self.exact.at_top():         # it didn't go to the top after all
+                        self.exact = None
+                        started = self.go_to_top(window["id"], folder)
+            else:
+                started = self.go_to_top(window["id"], folder)
+            if not started:
                 try:
                     folder.rmdir()            # nothing was saved, so don't leave an empty folder
                 except OSError:
@@ -690,7 +709,10 @@ class WindowJob(Job):
                     break
                 path = folder / f"{len(shots) + 1:03d}.png"
                 try:
-                    moved = self.scroll_and_grab(window["id"], shots[-1], path)
+                    if self.exact:
+                        moved = self.exact_step(window["id"], shots[-1], path)
+                    else:
+                        moved = self.scroll_and_grab(window["id"], shots[-1], path)
                 except RuntimeError:
                     # The screenshot failed: the window was probably closed. Keep the
                     # screenshots we have (and still make the PDF) instead of failing.
@@ -699,6 +721,9 @@ class WindowJob(Job):
                     break
                 if moved:
                     shots.append(path)
+                    if not self.exact:
+                        self.moves[path] = self.last_move
+                        self.drop_repeat(shots)
                     self.say("saved", len(shots), self.limit)
                     continue
                 # The content didn't move. Work out why.
@@ -707,7 +732,7 @@ class WindowJob(Job):
                     reason = "stopped"
                 elif self.mouse_moved():
                     reason = "moved"
-                elif self.way is None:
+                elif self.way is None and self.exact is None and not self.exact_checked:
                     reason = "unscrolled"     # no way of scrolling worked at all
                 else:
                     reason = "bottom"
@@ -802,7 +827,71 @@ class WindowJob(Job):
         if region:
             self.frame = region if self.frame is None else \
                 (min(self.frame[0], region[0]), max(self.frame[1], region[1]))
+        self.last_move = (moved, area)
         return moved, area
+
+    def exact_step(self, window_id, last, path):
+        """Scroll down most of a screen using the position the app reports, then screenshot.
+        True if it moved; False at the bottom or when stopped. If the app stops reporting
+        its position, or the window doesn't follow, carry on by comparing screenshots."""
+        if self.stop_clicked.is_set() or self.mouse_moved():
+            return False
+        if self.exact.at_bottom():
+            # At the bottom. Wait once in case the app is loading more, then look again.
+            if self.stop_clicked.wait(1.0) or self.exact.at_bottom():
+                return False
+        state = self.exact.read()
+        if state is None:
+            self.exact = None
+            return self.scroll_and_grab(window_id, last, path)
+        offset, visible, length = state
+        target = min(length - visible, offset + visible * WINDOW_TARGET)
+        after = None
+        for _ in range(3):
+            if not self.exact.go_to(target):
+                break
+            if not self.grab_when_still(window_id, path):
+                return False
+            after = self.exact.read()
+            if after is None or after[0] - offset <= visible * 0.95:
+                break
+            # The bar's numbers and the content's don't quite agree in this app, so it went
+            # further than a screen. Aim shorter, by how far off it was.
+            target = offset + (target - offset) * (visible * WINDOW_TARGET) / (after[0] - offset)
+        if after is None or after[0] <= offset + 0.5:
+            # The number didn't change, or the app stopped answering: go on the old way.
+            self.exact = None
+            return self.scroll_and_grab(window_id, last, path)
+        if not self.exact_checked:
+            # Make sure the window really moved, not just the number.
+            if content_shift(last, path)[0] == 0:
+                self.exact.go_to(offset)
+                self.exact = None
+                return self.scroll_and_grab(window_id, last, path)
+            self.exact_checked = True
+        return True
+
+    def drop_repeat(self, shots):
+        """Some apps scroll in uneven steps, so now and then a screenshot moves on only a
+        little from the one before. If the newest screenshot still lines up with the one
+        two back, the one in between adds nothing: remove it, so the capture has no
+        near-repeats. The newest takes its place and number."""
+        if len(shots) < 3:
+            return
+        first, middle, newest = shots[-3:]
+        step = self.moves.get(middle)
+        if not step or step[0] is None or step[0] >= 0.4 * step[1]:
+            return                            # the middle one moved on enough to keep
+        if int(first.stem) in self.gaps or int(middle.stem) in self.gaps:
+            return                            # something was skipped around here: keep everything
+        moved, area, _ = content_shift(first, newest, self.frame)
+        if moved in (0, None):
+            return                            # the newest doesn't line up with the first: keep it
+        middle.unlink(missing_ok=True)
+        newest.replace(middle)
+        self.moves.pop(newest, None)
+        self.moves[middle] = (moved, area)
+        shots[-2:] = [middle]
 
     def send(self, way, amount):
         """send_scroll, with the direction flipped for wheels that run backwards."""
@@ -996,6 +1085,112 @@ def raise_window(window):
                 return
     except Exception:
         pass  # couldn't raise it: carry on, which still works when it's the app's front window
+
+
+def ax_get(element, attribute):
+    """One Accessibility attribute, or None if the app doesn't report it."""
+    try:
+        err, value = AXUIElementCopyAttributeValue(element, attribute, None)
+        return value if err == 0 else None
+    except Exception:
+        return None
+
+
+def ax_frame(element):
+    """(left, top, width, height) of an Accessibility element in screen points, or None."""
+    try:
+        ok_p, position = AXValueGetValue(ax_get(element, kAXPositionAttribute), kAXValueCGPointType, None)
+        ok_s, size = AXValueGetValue(ax_get(element, kAXSizeAttribute), kAXValueCGSizeType, None)
+    except Exception:
+        return None
+    return (position.x, position.y, size.width, size.height) if ok_p and ok_s else None
+
+
+class ExactScroll:
+    """A scrolling part of a window that tells macOS exactly where it's scrolled to and how
+    long its content is, and lets us move it to an exact spot. Most standard Mac apps (Notes,
+    Finder, the App Store) do; many others (Messages, Chrome, ChatGPT) don't, and for those
+    we compare screenshots instead. This is the same information VoiceOver uses."""
+
+    def __init__(self, area, bar):
+        self.area, self.bar = area, bar
+
+    @classmethod
+    def under(cls, x, y):
+        """The usable scrolling part under the point (x, y), or None. Walks up from whatever
+        is at that point, so a sideways-scrolling row inside a page is passed over."""
+        try:
+            err, element = AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), x, y, None)
+        except Exception:
+            return None
+        for _ in range(40):
+            if err != 0 or element is None:
+                return None
+            bar = ax_get(element, "AXVerticalScrollBar")
+            if bar is not None:
+                found = cls(element, bar)
+                if found.usable():
+                    return found
+            element = ax_get(element, "AXParent")
+        return None
+
+    def usable(self):
+        try:
+            err, settable = AXUIElementIsAttributeSettable(self.bar, "AXValue", None)
+        except Exception:
+            return False
+        state = self.read()
+        return err == 0 and bool(settable) and state is not None and state[2] > state[1] + 1
+
+    def position(self):
+        """How far down the scroll bar is, from 0 (top) to 1 (bottom), or None."""
+        try:
+            return float(ax_get(self.bar, "AXValue"))
+        except (TypeError, ValueError):
+            return None
+
+    def read(self):
+        """(scrolled down by, visible height, full content height) in points, or None.
+        The content is the biggest thing inside the scrolling part: its height is the full
+        length, and how far its top is above the visible part is how far down we are."""
+        frame, position = ax_frame(self.area), self.position()
+        if frame is None or position is None:
+            return None
+        content = None
+        for child in ax_get(self.area, "AXContents") or ax_get(self.area, "AXChildren") or []:
+            child_frame = ax_frame(child)
+            if child_frame and (content is None or child_frame[3] > content[3]):
+                content = child_frame
+        if content is None or content[3] <= 0:
+            return None
+        visible, length = frame[3], content[3]
+        offset = frame[1] - content[1]
+        if not -1 <= offset <= length - visible + 1:
+            offset = position * max(0, length - visible)   # an odd answer: go by the bar instead
+        return offset, visible, length
+
+    def at_top(self):
+        state, position = self.read(), self.position()
+        return state is not None and (state[0] <= 1 or (position is not None and position <= 0.001))
+
+    def at_bottom(self):
+        """True at the bottom. The scroll bar counts too: some apps pad the content, so its
+        top never quite reaches the last spot while the bar is all the way down."""
+        state, position = self.read(), self.position()
+        return state is not None and (state[0] >= state[2] - state[1] - 1
+                                      or (position is not None and position >= 0.999))
+
+    def go_to(self, offset):
+        """Scroll so the content is `offset` points down. True if the app accepted it."""
+        state = self.read()
+        if state is None:
+            return False
+        room = state[2] - state[1]
+        value = 0.0 if room <= 0 else min(1.0, max(0.0, offset / room))
+        try:
+            return AXUIElementSetAttributeValue(self.bar, "AXValue", value) == 0
+        except Exception:
+            return False
 
 
 def bring_self_to_front():

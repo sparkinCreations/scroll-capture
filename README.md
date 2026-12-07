@@ -103,7 +103,7 @@ Logins from the app's own browser are remembered between runs in `~/.scroll_capt
 
 - Capturing a window works on Mac only.
 - Some sites block the app's own browser. Use the window way for those.
-- In window mode the app can't read the page, so it compares screenshots to see how far the page moved. A page made of identical repeating rows, like an empty table, can fool it.
+- In window mode, apps that tell macOS where they're scrolled to (most standard Mac apps, like Notes, Finder and the App Store) are scrolled exactly, one screen at a time. Other apps (like Messages, ChatGPT and Chrome) don't say, so the app compares screenshots to see how far the window moved instead. A page made of identical repeating rows, like an empty table, can fool that way.
 
 ## Languages
 
